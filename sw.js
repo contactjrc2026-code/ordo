@@ -1,6 +1,6 @@
 /* Service worker : fonctionnement hors ligne. Ne met en cache que les fichiers de l'application
  * (jamais de données patient, jamais les réponses de sites tiers). */
-const CACHE = 'ordo-4.0-a1183683f4';
+const CACHE = 'ordo-72ae63e645';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', (e) => {
