@@ -3770,6 +3770,18 @@ else if (typeof exports === 'object')
   const VALVE_FIELDS = ['valvePos', 'valveType', 'rythme', 'atcdThromboValve', 'atcdAvc'];
   function valveRisk(v) {
     const missing = VALVE_FIELDS.filter((k) => !v[k]).map((k) => FIELDS[k]);
+    // R6.3 : la dispense de relais exige TOUS les critères de faible risque ; un seul critère défavorable renseigné suffit
+    // à indiquer le relais post-procédural (R6.4), sans attendre les autres données (choix du prescripteur 13/12/2026).
+    const dis = [];
+    if (v.valvePos && v.valvePos !== 'aortique') dis.push(v.valvePos === 'multiple' ? 'plusieurs valves' : `valve ${v.valvePos}`);
+    if (v.valveType && v.valveType !== 'double-ailettes') dis.push(v.valveType === 'bille' ? 'valve à bille' : v.valveType === 'mono-disque' ? 'valve mono-disque' : 'type de prothèse inconnu');
+    if (v.rythme && v.rythme !== 'sinusal') dis.push('rythme non sinusal');
+    if (v.atcdThromboValve === 'oui') dis.push('antécédent thrombotique lié à la valve');
+    if (missing.length && dis.length) {
+      const highest = v.valveType === 'bille' || v.valvePos === 'multiple' || v.atcdAvc === 'oui';
+      return { missing: [], lowRisk: false, why: dis, highest, flags: highest ? [{ level: 'orange', text: 'Valve mécanique à risque thrombotique le plus élevé (argumentaire Q6) : relais à organiser avec le cardiologue.' }] : [],
+        text: `Valve hors critères de faible risque (${dis.join(', ')}) : relais post-procédural par HBPM en deux injections par jour, débuté idéalement entre 48 et 72 h, arrêté dès le premier INR ≥ 2 (R6.4).` };
+    }
     if (missing.length) return { missing };
     const lowRisk = v.valvePos === 'aortique' && v.valveType === 'double-ailettes' && v.rythme === 'sinusal' && v.atcdThromboValve === 'non';
     const why = [];
@@ -3983,7 +3995,9 @@ else if (typeof exports === 'object')
       }
       if (f.indicCode === 'complexe') return { status: 'hors-champ', notes: ['MTEV complexe : contacter le médecin référent pour une stratégie personnalisée incluant des relais pré- et/ou post-procéduraux ou l\'absence de relais (R7.3).'], flags: [{ level: 'red', text: 'MTEV complexe sous AVK : contacter le médecin référent — stratégie personnalisée (R7.3).' }] };
       const VR = f.indicCode === 'valve' ? valveRisk(f.valve || {}) : null;
-      if (VR && VR.missing.length) return { status: 'manquant', missing: VR.missing, notes: ['Valve mécanique : position, type de prothèse, rythme et antécédents thrombotiques déterminent le relais post-procédural (R6.3, R6.4) et le niveau de risque thrombotique (argumentaire Q6).'] };
+      // Valve mécanique : le relais pré-procédural est indiqué quelle que soit la valve (R6.1) ; position, type, rythme et
+      // antécédents ne conditionnent que le relais post-procédural (R6.3, R6.4) → pas de blocage avant l'intervention (choix du prescripteur 13/12/2026)
+      if (VR && VR.missing.length) Object.assign(VR, { flags: [], text: `Relais post-procédural (R6.3, R6.4) à décider après l'intervention : préciser ${VR.missing.map((m) => m.replace(/^Valve mécanique : /, '').replace(/ \(.*$/, '').toLowerCase()).join(', ')}.` });
       if (RELAY.has(f.indicCode) && f.dfge == null) return { status: 'manquant', missing: [FIELDS.dfge], notes: ['Informations insuffisantes pour le relais : il dépend du DFGe (< 30 : HNF ou HBPM aux posologies de la RFE, R10.5).'] };
       if (RELAY.has(f.indicCode) && f.poids == null) return { status: 'manquant', missing: [FIELDS.poids], notes: ['Informations insuffisantes pour le relais : la dose d\'héparine se calcule sur le poids.'] };
       const rs = relayStatus(f.indicCode);
@@ -5494,9 +5508,12 @@ else if (typeof exports === 'object')
       if (decided && acted) continue;
       if (decided && mine.some((r) => r.status === 'proposition' && (d.decisions[choiceKey(drug, r.rule)] || {}).state === 'accepte')) { keep.push(drug); tr(drug, { kind: 'keep' }); continue; }
       const c = cont[drug.id];
-      if (c === 'poursuivre') { keep.push(drug); tr(drug, { kind: 'keep' }); }
+      const isAC = drug.classes.some((k) => k === 'avk' || k === 'aod');
+      const acMiss = isAC && mine.some((r) => r.status === 'manquant');
+      if (acMiss) { blocking.push(`${label(drug)} : informations manquantes (${mine.flatMap((r) => r.missing || []).map((m) => (typeof m === 'string' ? m : m.label)).join(' ; ')}) — à compléter à l'étape 2.`); continue; }
+      if (c === 'poursuivre' && !isAC) { keep.push(drug); tr(drug, { kind: 'keep' }); }
       else if (c === 'autre' && String(cons[drug.id] || '').trim()) { others.push({ title: rxLabel(drug), lines: [cons[drug.id].trim()] }); tr(drug, { kind: 'other', text: cons[drug.id].trim(), modifie: true }); }
-      else blocking.push(`${label(drug)} : choisir « poursuivre aux doses habituelles » ou saisir une consigne.`);
+      else blocking.push(isAC ? `${label(drug)} : rédiger la consigne pour cet anticoagulant (pas de poursuite par défaut).` : `${label(drug)} : choisir « poursuivre aux doses habituelles » ou saisir une consigne.`);
     }
     // Anti-P2Y12 poursuivi avec ALR rachidienne ou bloc profond : contre-indication (GIHP 2018, accord fort), quelle que soit la voie de décision
     const an = d.ctx.anesthesie || {};
@@ -5753,6 +5770,10 @@ else if (typeof exports === 'object')
         const when = it.when.day === 0 ? `le ${m || 'soir'} de l'opération` : `${dayShort(d, it.when.day).toLowerCase()}${m ? ' (' + m + ')' : ''}`;
         const aspi = (it.needs || []).includes('aspiFin') ? ' et arrêter l\'ASPIRINE ce jour-là' : '';
         out.push(`Reprendre ${nm} : ${when}${aspi}.`);
+        if (it.relay && it.relay.kind === 'curatif' && it.relay.day != null) {
+          const hep = (pl && pl.injections && pl.injections[0] && pl.injections[0].title) ? String(pl.injections[0].title).split(' ')[0].toUpperCase() : 'l\'héparine';
+          out.push(`À partir du ${dayShort(d, it.relay.day).toLowerCase()} : piqûres de ${hep} matin et soir, à la dose adaptée à votre poids${pl && pl.prophy ? ' (elles remplacent la piqûre contre les phlébites)' : ''}, jusqu'à ce que l'INR dépasse 2.`);
+        }
       } else out.push(`${nm} : à reprendre quand l'équipe vous le dira.`);
     }
     return out;
@@ -6217,7 +6238,7 @@ else if (typeof exports === 'object')
       if (code === 'fa' || code === 'fa-atcd') { why = 'FA : reprise dans les 24 h, sans dose de charge et sans relais héparinique à dose curative (R5.4, 1+).'; }
       else if (code === 'valve') {
         const VR = App.PreopRules.valveRisk({ valvePos: drug.valvePos, valveType: drug.valveType, rythme: drug.rythme, atcdThromboValve: drug.atcdThromboValve, atcdAvc: drug.atcdAvc });
-        if (VR.missing.length) return decide('Valve mécanique : informations insuffisantes', 'préciser à l\'étape 2 : ' + VR.missing.join(' ; ') + ' (R6.3)');
+        if (VR.missing.length) return decide('Valve mécanique : relais après l\'intervention à décider', 'les critères renseignés sont compatibles avec le faible risque (R6.3) : préciser à l\'étape 2 ' + VR.missing.join(' ; '));
         if (P.rythmeNonSinusal) VR.lowRisk = false;
         needRelay = !VR.lowRisk; why = VR.text;
         base.flags.push(...VR.flags);
@@ -6525,7 +6546,10 @@ else if (typeof exports === 'object')
     const avk = (it.drug.classes || []).includes('avk');
     const resume = it.when && it.when.day != null ? it.when.day : null;
     if (!avk && resume != null && resume <= start) return { none: true, drug: it.drug };
-    return { drug: it.drug, avk, start, end: avk || resume == null ? null : resume - 1, prod: product(d) };
+    // AVK avec relais curatif post-procédural (R6.4, R7.6…) : la prophylaxie s'arrête quand l'héparine curative commence (« dès que le patient est anticoagulé de façon curative »)
+    const cur = avk && it.relay && it.relay.kind === 'curatif' && it.relay.day != null ? it.relay.day : null;
+    if (cur != null && cur <= start) return { none: true, drug: it.drug };
+    return { drug: it.drug, avk, start, end: cur != null ? cur - 1 : avk || resume == null ? null : resume - 1, curDay: cur, prod: product(d) };
   }
 
   App.Thrombo = { CATS, GENERAL, VERIFIED_ON, SRC, propose, product, schedule, majorFR, isAC };
@@ -8379,7 +8403,10 @@ else if (typeof exports === 'object')
     const dec = d.decisions[key];
     const s = r.rule && R().SOURCES[r.rule.source];
     const red = (r.flags || []).some((f) => f.level === 'red');
-    const needChoice = r.status !== 'proposition' || (dec && dec.state === 'refuse');
+    // Anticoagulant oral : jamais de « poursuivre » en un clic (bug valve mécanique + PTH, 13/12/2026) ; données manquantes → les compléter
+    const isAC = r.drug.classes.some((c) => c === 'avk' || c === 'aod');
+    const acMissing = isAC && r.status === 'manquant';
+    const needChoice = !acMissing && (r.status !== 'proposition' || (dec && dec.state === 'refuse'));
     const cont = (d.continuer || {})[r.drug.id];
     const proto = r.rule && r.rule.source === 'protocole';
     const compact = dec && dec.state === 'accepte' && !red;
@@ -8391,6 +8418,7 @@ else if (typeof exports === 'object')
       ${r.aap && r.aap.switchDay != null && d.ctx.dateTime ? `<div class="small"><b>Remplacement par l'aspirine : ${esc(Preop.fmtDay(Preop.dayOffset(d.ctx.dateTime, r.aap.switchDay)))} (J${r.aap.switchDay})</b> — plus de 7 jours avant l'intervention</div>` : ''}
       ${r.aap && r.aap.reprise && r.status === 'proposition' && r.aap.decision !== 'poursuite' ? `<div class="small">Reprise envisagée : ${esc(r.aap.reprise)}</div>` : ''}
       ${r.aap && r.aap.divergences && r.aap.divergences.length ? `<details class="small" style="margin-top:4px"><summary>Divergence entre recommandations</summary>${r.aap.divergences.map((x) => `<p>${esc(x)}</p>`).join('')}</details>` : ''}
+      ${acMissing ? `<div class="alert warn"><b>Anticoagulant : informations à compléter</b><div class="d">Sans elles, l'appli ne propose ni arrêt ni poursuite, et l'ordonnance reste bloquée. Complétez-les à l'étape 2 (Traitements).</div></div>` : ''}
       ${r.needsSched ? `<div class="alert warn"><b>Horaires de prise à préciser</b><div class="d">Renseignez les prises habituelles (étape 2) : la dernière prise ne peut pas être datée ni horodatée sans elles.</div></div>` : ''}
       ${r.status === 'proposition' ? `<p class="lead">${esc(r.proposal)}</p>${r.rx && r.rx.filter((x) => x.kind !== 'continue').length ? `<ul class="tl">${r.rx.filter((x) => x.kind !== 'continue').map((x) => `<li>${esc(rxPreview(d, x))}</li>`).join('')}</ul>` : ''}` : ''}
       <dl class="kvp">
@@ -8404,7 +8432,7 @@ else if (typeof exports === 'object')
       ${compact ? `${decBox(d, r, dec)}<button class="linkbtn" data-act="po-undec" data-k="${esc(key)}">Changer la décision</button>` : r.status === 'proposition' ? `<div class="row"><button class="btn danger" data-act="po-dec" data-k="${esc(key)}" data-s="refuse">Refuser</button><button class="btn sec" data-act="po-dec" data-k="${esc(key)}" data-s="modifie">Modifier</button><button class="btn" data-act="po-dec" data-k="${esc(key)}" data-s="accepte">Accepter</button></div>
         ${dec && dec.state === 'modifie' ? `<label class="f" style="margin-top:8px"><span>Votre prescription pour ce traitement</span><textarea data-pdec="${esc(key)}">${esc(dec.text || '')}</textarea></label>` : ''}
         ${decBox(d, r, dec)}` : ''}
-      ${needChoice ? `<div style="margin-top:8px"><div class="small" style="margin-bottom:4px"><b>Votre décision pour l'ordonnance</b></div><div class="seg">${[['poursuivre', 'Poursuivre aux doses habituelles'], ['autre', 'Autre consigne']].map(([v, t]) => `<button type="button" data-act="po-cont" data-i="${r.drug.id}" data-v="${v}" class="${cont === v ? 'on' : ''}">${t}</button>`).join('')}</div>
+      ${needChoice ? `<div style="margin-top:8px"><div class="small" style="margin-bottom:4px"><b>Votre décision pour l'ordonnance</b></div><div class="seg">${(isAC ? [['autre', 'Rédiger la consigne (anticoagulant : pas de poursuite par défaut)']] : [['poursuivre', 'Poursuivre aux doses habituelles'], ['autre', 'Autre consigne']]).map(([v, t]) => `<button type="button" data-act="po-cont" data-i="${r.drug.id}" data-v="${v}" class="${cont === v ? 'on' : ''}">${t}</button>`).join('')}</div>
         ${cont === 'autre' ? `<label class="f" style="margin-top:6px"><span>Consigne (imprimée sur l'ordonnance)</span><textarea data-pcons="${r.drug.id}" rows="2">${esc((d.consignes || {})[r.drug.id] || '')}</textarea></label>` : ''}</div>` : ''}
     </div>`;
   }
